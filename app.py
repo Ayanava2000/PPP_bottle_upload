@@ -50,6 +50,7 @@ SUPPLIERS = [
     {"number": 5,  "uuid": "a211577a-f193-4a53-80e0-cc6664e8f68c", "name": "Heinz-Glas",        "total": 264},
     {"number": 7,  "uuid": "a225d5ee-b480-4d29-9052-38bba3230740", "name": "Gläser & Flaschen", "total": 301},
     {"number": 8,  "uuid": "01a1ac05-63aa-7037-85bf-8fdd74545d5b", "name": "Rosa Heinz",        "total": 446},
+    {"number": 9,  "uuid": "01a1ea8b-2d2e-7285-b3e7-cc14629572f3", "name": "Gramß",             "total": 17},
     {"number": 10, "uuid": "01a244f5-8751-706a-aa24-d4480bcac21b", "name": "Certina Packaging", "total": 890},
 ]
 
