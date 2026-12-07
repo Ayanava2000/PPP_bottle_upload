@@ -1,1231 +1,456 @@
-import streamlit as st
-import requests
-import pandas as pd
-import cv2
-import numpy as np
+"""
+Bottle Upload Backend Dashboard (v3) - restyled to the Premium Packaging Portal brand.
 
-from urllib.request import urlopen
+Same data, queries, filters and calculations as app_v2.py. Visual changes only:
+  * theme in .streamlit/config.toml, extra CSS + HTML helpers in style.py
+  * blush header band, KPI row with "Not Ready" as the hero number
+  * supplier overview as one progress list, worst upload % first
+  * table: st.dataframe (themed) instead of AgGrid; status as coloured text
+    labels instead of emoji dots
+  * preview styled like a storefront product card + field checklist
+
+Status values are now plain words ("Yes" / "No" / "Ready" / "Not Ready" /
+"n/a (round)" / "not checked" / "not loaded"); the filters compare against
+these words exactly as v2 compared against the emoji versions.
+
+Credentials stay in .streamlit/secrets.toml (api_token, tenant_id).
+
+Run:  streamlit run app_v3.py
+"""
+
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from urllib.request import urlopen
 
-from st_aggrid import (
-    AgGrid,
-    GridOptionsBuilder,
-    GridUpdateMode
-)
+import cv2
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+
+import style
+
+BASE_URL = "https://ppp-configurator.packperform.com"
+DETAIL_WORKERS = 8
 
 
 # ============================================================
-# SUPPLIER
+# SUPPLIERS
 # ============================================================
+# number   = backend supplier number (filter: /bottles?filters[suppliers][]=N)
+# uuid     = supplierId returned by GET /bottles/{uuid}
+# total    = products we have for this supplier (for "uploaded/total")
+#            Rosa Heinz: 446 scraped products; Certina: 890 scraped neck variants.
+
+SUPPLIERS = [
+    {"number": 6,  "uuid": "a225d584-bf9c-4302-b794-0c85d10a7c2c", "name": "Wiegand-Glas",      "total": 887},
+    {"number": 3,  "uuid": "a20968cd-906d-482c-b13e-695308025100", "name": "Etivera",           "total": 189},
+    {"number": 4,  "uuid": "a20968e2-1239-4ed0-8ae4-67c6c9fa2673", "name": "Systempack",        "total": 225},
+    {"number": 5,  "uuid": "a211577a-f193-4a53-80e0-cc6664e8f68c", "name": "Heinz-Glas",        "total": 264},
+    {"number": 7,  "uuid": "a225d5ee-b480-4d29-9052-38bba3230740", "name": "Gläser & Flaschen", "total": 301},
+    {"number": 8,  "uuid": "01a1ac05-63aa-7037-85bf-8fdd74545d5b", "name": "Rosa Heinz",        "total": 446},
+    {"number": 10, "uuid": "01a244f5-8751-706a-aa24-d4480bcac21b", "name": "Certina Packaging", "total": 890},
+]
+
+SUPPLIER_NAMES = {}
+for s in SUPPLIERS:
+    SUPPLIER_NAMES[s["uuid"]] = s["name"]
+    SUPPLIER_NAMES[str(s["number"])] = s["name"]
+
 
 def get_supplier_name(supplier_id):
-
-    suppliers = {
-        "6": "Wiegand-Glas",
-        "3": "Etivera",
-        "4": "Systempack",
-        "5": "Heinz-Glas",
-        "7": "Gläser & Flaschen"
-    }
-
-    return suppliers.get(
-        str(supplier_id),
-        f"Unknown ({supplier_id})"
-    )
+    if supplier_id in (None, ""):
+        return "Unknown (None)"
+    return SUPPLIER_NAMES.get(str(supplier_id), f"Unknown ({supplier_id})")
 
 
 # ============================================================
-# YES / NO BADGE
+# HELPERS
 # ============================================================
+
+YES, NO = "Yes", "No"
+READY, NOT_READY = "Ready", "Not Ready"
+
 
 def yes_no_badge(value):
+    return YES if value is not None and value != "" else NO
 
-    if value is not None and value != "":
-        return "🟢 Yes"
 
-    return "🔴 No"
+def api_get(headers, path, params=None, attempts=4, timeout=60):
+    """GET with retries: the backend sometimes answers 500 once."""
+    last = None
+    for i in range(attempts):
+        try:
+            r = requests.get(f"{BASE_URL}{path}", headers=headers,
+                             params=params, timeout=timeout)
+            if r.status_code == 200:
+                return r.json()
+            last = f"HTTP {r.status_code}"
+            if r.status_code < 500 and r.status_code != 429:
+                break
+        except requests.RequestException as e:
+            last = str(e)
+        time.sleep(2 * (i + 1))
+    raise RuntimeError(f"GET {path} failed: {last}")
 
 
 # ============================================================
-# BOTTLE DETAILS API
+# API  (unchanged from v2)
 # ============================================================
 
-@st.cache_data(ttl=3600)
+def _paged(headers, params):
+    """All pages of /bottles for the given filter (500 per page, pages fetched in parallel)."""
+    first = api_get(headers, "/api/v1/bottles", {**params, "page": 1, "perPage": 500}, timeout=120)
+    last = (first.get("meta") or {}).get("last_page") or 1
+    pages = [first]
+    if last > 1:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            pages += list(ex.map(lambda p: api_get(headers, "/api/v1/bottles",
+                                                   {**params, "page": p, "perPage": 500},
+                                                   timeout=120), range(2, last + 1)))
+    return [b for page in pages for b in page["data"]]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_bottles(headers):
+    """Bottle list + supplier of every bottle (via the supplier filter) - no per-bottle calls."""
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        all_future = ex.submit(_paged, headers, {})
+        sup_futures = {s["name"]: ex.submit(_paged, headers, {"filters[suppliers][]": s["number"]})
+                       for s in SUPPLIERS}
+        bottles = list({b["uuid"]: b for b in all_future.result()}.values())
+        supplier_of = {}
+        for name, fut in sup_futures.items():
+            for b in fut.result():
+                supplier_of[b["uuid"]] = name
+    return bottles, supplier_of
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
 def get_bottle_params(headers, uuid):
-
-    response = requests.get(
-        f"https://ppp-configurator.packperform.com/api/v1/bottles/{uuid}",
-        headers=headers,
-        timeout=20
-    )
-
-    response.raise_for_status()
-
-    return response.json()["data"]
+    return api_get(headers, f"/api/v1/bottles/{uuid}")["data"]
 
 
-# ============================================================
-# BUILD FULL BOTTLE ROW
-# ============================================================
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_width_depth(headers, uuids):
+    """Width/depth are not in the list: fetch details only for bottles without a diameter."""
+    def one(u):
+        try:
+            d = get_bottle_params(headers, u)
+            return u, (d.get("width"), d.get("depth"))
+        except Exception:
+            return u, None
+    with ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as ex:
+        return dict(ex.map(one, uuids))
 
-@st.cache_data(ttl=3600)
-def get_full_bottle(bottle):
 
-    details = get_bottle_params(
-        headers,
-        bottle["uuid"]
-    )
-
-    # ========================================================
-    # PRODUCT IMAGES
-    # ========================================================
+def get_full_bottle(bottle, supplier_name, width_depth):
+    details = bottle  # the list already holds everything except supplier / width / depth
+    wd = width_depth.get(bottle["uuid"], "round")
+    if wd == "round":          # has a diameter: width/depth not needed
+        width_badge = depth_badge = "n/a (round)"
+    elif wd == "skipped":
+        width_badge = depth_badge = "not checked"
+    elif wd is None:
+        width_badge = depth_badge = "not loaded"
+    else:
+        width, depth = wd
+        width_badge, depth_badge = yes_no_badge(width), yes_no_badge(depth)
 
     product_images = details.get("productImages") or []
-
-    image_url = None
-
-    if product_images:
-        image_url = product_images[0].get("url")
-
-
-    # ========================================================
-    # PPP ART NO
-    # ========================================================
-
-    # PPP Art No is taken from the detailed bottle response.
-    #
-    # Fallback to the bottle list response if necessary.
-
-    ppp_art_no = (
-        details.get("artNo")
-        or bottle.get("artNo")
-        or "No"
-    )
-
-
-    # ========================================================
-    # PRODUCT SPECIFICATIONS
-    # ========================================================
-
-    height = details.get("height")
-    diameter = details.get("diameter")
-    width = details.get("width")
-    depth = details.get("depth")
-    volume = details.get("volume")
-
-
-    # ========================================================
-    # PRINTING AREAS
-    # ========================================================
+    main = next((i for i in product_images if i.get("isMain")),
+                product_images[0] if product_images else None)
+    image_url = main.get("url") if main else None
 
     printing_areas = details.get("printingAreas") or []
-
     if printing_areas:
-
         pa = printing_areas[0] or {}
-
-        # ----------------------------------------------------
-        # PRINTING AREA EXISTS
-        # ----------------------------------------------------
-
-        has_printing_area = "🟢 Yes"
-
-
-        # ----------------------------------------------------
-        # PA NAME
-        # ----------------------------------------------------
-
-        pa_name = yes_no_badge(
-            pa.get("name")
-        )
-
-
-        # ----------------------------------------------------
-        # PA WIDTH
-        # ----------------------------------------------------
-
-        pa_width = yes_no_badge(
-            pa.get("width")
-        )
-
-
-        # ----------------------------------------------------
-        # PA HEIGHT
-        # ----------------------------------------------------
-
-        pa_height = yes_no_badge(
-            pa.get("height")
-        )
-
-
-        # ----------------------------------------------------
-        # PA IMAGE
-        # ----------------------------------------------------
-        #
-        # PA image specifically uses configImageUrl.
-        #
-
-        pa_image = yes_no_badge(
-            pa.get("configImageUrl")
-        )
-
+        has_pa = YES
+        pa_name = yes_no_badge(pa.get("name"))
+        pa_width = yes_no_badge(pa.get("width"))
+        pa_height = yes_no_badge(pa.get("height"))
+        pa_image = yes_no_badge(pa.get("configImageUrl"))
     else:
-
-        # ----------------------------------------------------
-        # NO PRINTING AREA
-        # ----------------------------------------------------
-
-        has_printing_area = "🔴 No"
-
-        pa_name = "🔴 No"
-        pa_width = "🔴 No"
-        pa_height = "🔴 No"
-        pa_image = "🔴 No"
-
-
-    # ========================================================
-    # SUPPLIER
-    # ========================================================
-
-    supplier = get_supplier_name(
-        details.get("supplierId")
-    )
-
-
-    # ========================================================
-    # RETURN DATA
-    # ========================================================
+        has_pa = pa_name = pa_width = pa_height = pa_image = NO
 
     return {
-
-        # ----------------------------------------------------
-        # IDENTIFICATION
-        # ----------------------------------------------------
-
-        "UUID": details.get("uuid"),
-
-        "PPP Art No": ppp_art_no,
-
-        "Name": details.get("name"),
-
-        "Article No": details.get(
-            "supplierArticleNo"
-        ),
-
+        "UUID": details.get("uuid") or bottle.get("uuid"),
+        "PPP Art No": details.get("artNo") or bottle.get("artNo") or "No",
+        "Name": details.get("name") or bottle.get("name"),
+        "Article No": details.get("supplierArticleNo") or bottle.get("supplierArticleNo"),
         "Image URL": image_url,
 
+        "Height": yes_no_badge(details.get("height")),
+        "Diameter": yes_no_badge(details.get("diameter")),
+        "Width": width_badge,
+        "Depth": depth_badge,
+        "Volume": yes_no_badge(details.get("volume")),
 
-        # ----------------------------------------------------
-        # PRODUCT SPECIFICATIONS
-        # ----------------------------------------------------
-        #
-        # Only Yes / No is displayed.
-        #
+        "Supplier": supplier_name or "Unknown (None)",
 
-        "Height": yes_no_badge(
-            height
-        ),
+        "Has Image": YES if product_images else NO,
+        "Has Categories": YES if details.get("productCategories") else NO,
 
-        "Diameter": yes_no_badge(
-            diameter
-        ),
-
-        "Width": yes_no_badge(
-            width
-        ),
-
-        "Depth": yes_no_badge(
-            depth
-        ),
-
-        "Volume": yes_no_badge(
-            volume
-        ),
-
-
-        # ----------------------------------------------------
-        # SUPPLIER
-        # ----------------------------------------------------
-
-        "Supplier": supplier,
-
-
-        # ----------------------------------------------------
-        # IMAGE
-        # ----------------------------------------------------
-
-        "Has Image": (
-            "🟢 Yes"
-            if product_images
-            else "🔴 No"
-        ),
-
-
-        # ----------------------------------------------------
-        # PRINTING AREA
-        # ----------------------------------------------------
-
-        "Has Printing Area": has_printing_area,
-
+        "Has Printing Area": has_pa,
         "PA Name": pa_name,
-
         "PA Width": pa_width,
-
         "PA Height": pa_height,
-
         "PA Image": pa_image,
 
-
-        # ----------------------------------------------------
-        # PRICE
-        # ----------------------------------------------------
-
-        "Has Price": (
-            "🟢 Yes"
-            if bottle.get("priceBundleId")
-            else "🔴 No"
-        ),
-
-
-        # ----------------------------------------------------
-        # LIDS
-        # ----------------------------------------------------
-
-        "Has Lids": (
-            "🟢 Yes"
-            if bottle.get("lids")
-            else "🔴 No"
-        ),
-
-
-        # ----------------------------------------------------
-        # CONFIGURATION
-        # ----------------------------------------------------
-
-        "Ready for Configuration": (
-            "🟢 Ready"
-            if bottle.get(
-                "isReadyForConfiguration"
-            )
-            else "🔴 Not Ready"
-        )
+        "Has Price": YES if bottle.get("priceBundleId") else NO,
+        "Has Lids": YES if bottle.get("lids") else NO,
+        "Ready for Configuration": READY if bottle.get("isReadyForConfiguration") else NOT_READY,
     }
 
 
-# ============================================================
-# LOAD BOTTLES
-# ============================================================
-
-@st.cache_data(ttl=300)
-def load_bottles(headers):
-
-    response = requests.get(
-        "https://ppp-configurator.packperform.com/api/v1/bottles",
-        headers=headers,
-        timeout=20
-    )
-
-    response.raise_for_status()
-
-    return response.json()["data"]
-
-
-# ============================================================
-# IMAGE QUALITY
-# ============================================================
-
-@st.cache_data
-def check_image_quality(
-    image_url,
-    blur_threshold=0.4,
-    min_width=500,
-    min_height=500
-):
-
+@st.cache_data(show_spinner=False)
+def check_image_quality(image_url, blur_threshold=0.4):
     if not image_url:
         return "No Image"
-
     try:
-
-        # ----------------------------------------------------
-        # DOWNLOAD IMAGE
-        # ----------------------------------------------------
-
-        resp = urlopen(
-            image_url,
-            timeout=20
-        )
-
-        image = np.asarray(
-            bytearray(resp.read()),
-            dtype=np.uint8
-        )
-
-        img = cv2.imdecode(
-            image,
-            cv2.IMREAD_COLOR
-        )
-
+        image = np.asarray(bytearray(urlopen(image_url, timeout=20).read()), dtype=np.uint8)
+        img = cv2.imdecode(image, cv2.IMREAD_COLOR)
         if img is None:
             return "Low"
-
-
-        # ----------------------------------------------------
-        # RESOLUTION
-        # ----------------------------------------------------
-
         height, width = img.shape[:2]
-
-
-        # ----------------------------------------------------
-        # BLUR DETECTION
-        # ----------------------------------------------------
-
-        gray = cv2.cvtColor(
-            img,
-            cv2.COLOR_BGR2GRAY
-        )
-
-        sharpness = cv2.Laplacian(
-            gray,
-            cv2.CV_64F
-        ).var()
-
-
-        if sharpness < blur_threshold:
-
-            return {
-                "quality": "Low",
-                "width": width,
-                "height": height,
-                "sharpness": float(sharpness)
-            }
-
-
-        return {
-            "quality": "Good",
-            "width": width,
-            "height": height,
-            "sharpness": float(sharpness)
-        }
-
-
+        sharpness = cv2.Laplacian(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
+        return {"quality": "Low" if sharpness < blur_threshold else "Good",
+                "width": width, "height": height, "sharpness": float(sharpness)}
     except Exception:
-
         return "Low"
 
 
 # ============================================================
-# PAGE CONFIG
+# PAGE + HEADER BAND
 # ============================================================
 
-st.set_page_config(
-    page_title="Bottle Configuration Dashboard",
-    layout="wide"
-)
+st.set_page_config(page_title="Bottle Upload", layout="wide")
+style.inject_css()
 
-
-# ============================================================
-# HEADER
-# ============================================================
-
-st.caption(
-    f"Last refreshed: "
-    f"{datetime.now().strftime('%d-%m-%Y %H:%M:%S')}"
-)
-
-
-title_col, refresh_col = st.columns(
-    [8, 1]
-)
-
-
-with title_col:
-
-    st.title(
-        "Bottle Upload Backend Dashboard"
-    )
-
-
-with refresh_col:
-
-    st.write("")
-    st.write("")
-
-    if st.button("🔄 Refresh"):
-
-        # Clear all API/data caches
-        load_bottles.clear()
-        get_bottle_params.clear()
-        get_full_bottle.clear()
-        check_image_quality.clear()
-
-        st.rerun()
-
-
-# ============================================================
-# API
-# ============================================================
-
-api_token = st.secrets["api_token"]
-tenant_id = st.secrets["tenant_id"]
-
+with st.container(key="hero"):
+    title_col, refresh_col = st.columns([6, 1], vertical_alignment="center")
+    with title_col:
+        st.markdown(
+            '<div class="hero-title">Bottle Upload</div>'
+            f'<div class="hero-caption">Backend monitor · Last refreshed '
+            f'{datetime.now().strftime("%d-%m-%Y %H:%M:%S")}</div>',
+            unsafe_allow_html=True)
+    with refresh_col:
+        if st.button("Refresh", width="stretch"):
+            load_bottles.clear()
+            get_bottle_params.clear()
+            load_width_depth.clear()
+            check_image_quality.clear()
+            st.rerun()
 
 headers = {
-    "Authorization": f"Bearer {api_token}",
-    "X-Tenant-ID": tenant_id,
+    "Authorization": f"Bearer {st.secrets['api_token']}",
+    "X-Tenant-ID": st.secrets["tenant_id"],
+    "Accept": "application/json",
 }
 
 
 # ============================================================
-# LOAD BOTTLES
+# LOAD DATA
 # ============================================================
 
-bottles = load_bottles(
-    headers
-)
+try:
+    with st.spinner("Loading bottle list and suppliers..."):
+        bottles, supplier_of = load_bottles(headers)
+    no_diameter = tuple(sorted(b["uuid"] for b in bottles if not b.get("diameter")))
+    with st.sidebar:
+        style.section_label("Data")
+        load_wd = st.checkbox(
+            f"Check width/depth of the {len(no_diameter)} bottles without diameter",
+            help="Width/depth are not in the bottle list; this opens each of these bottles "
+                 "(~6 s each on the backend, takes several minutes the first time).")
+    if load_wd:
+        with st.spinner(f"Loading width/depth for {len(no_diameter)} bottles without a diameter..."):
+            width_depth = load_width_depth(headers, no_diameter)
+    else:
+        width_depth = {u: "skipped" for u in no_diameter}
+except Exception as e:
+    st.error(f"Could not load the bottles: {e}")
+    st.stop()
 
+df = pd.DataFrame([get_full_bottle(b, supplier_of.get(b["uuid"]), width_depth) for b in bottles])
 
-# ============================================================
-# BUILD DATAFRAME
-# ============================================================
-
-progress_text = st.empty()
-
-progress_text.info(
-    "Loading bottle details..."
-)
-
-progress = st.progress(0)
-
-rows = []
-
-
-with ThreadPoolExecutor(
-    max_workers=20
-) as executor:
-
-    for i, row in enumerate(
-        executor.map(
-            get_full_bottle,
-            bottles
-        )
-    ):
-
-        rows.append(row)
-
-        progress.progress(
-            (i + 1) / len(bottles)
-        )
-
-
-progress.empty()
-progress_text.empty()
-
-
-df = pd.DataFrame(
-    rows
-)
+failed = sum(1 for v in width_depth.values() if v is None)
+if failed:
+    st.warning(f"Width/depth could not be loaded for {failed} bottles (backend errors). "
+               "Press Refresh to try again.")
 
 
 # ============================================================
-# KPI CARDS
+# KPI ROW
 # ============================================================
 
 total = len(bottles)
-
-
-ready = sum(
-    bool(
-        bottle.get(
-            "isReadyForConfiguration"
-        )
-    )
-    for bottle in bottles
-)
-
-
+ready = sum(bool(b.get("isReadyForConfiguration")) for b in bottles)
 not_ready = total - ready
+without_image = int((df["Has Image"] == NO).sum())
+ready_share = ready / total * 100 if total else 0
 
-
-c1, c2, c3 = st.columns(3)
-
-
-c1.metric(
-    "Total Bottles",
-    total
-)
-
-
-c2.metric(
-    "Ready",
-    ready
-)
-
-
-c3.metric(
-    "Not Ready",
-    not_ready
-)
+style.section_label("Overview")
+style.kpi_row([
+    {"label": "Not Ready", "value": f"{not_ready}", "hero": True,
+     "color": "status-warn" if not_ready > 0 else None},
+    {"label": "Ready", "value": f'{ready} <span class="share">· {ready_share:.0f}%</span>'},
+    {"label": "Total Bottles", "value": f"{total}"},
+    {"label": "Without Image", "value": f"{without_image}",
+     "color": "status-critical" if without_image > 0 else None},
+])
+st.space("large")
 
 
 # ============================================================
-# SUPPLIER OVERVIEW
+# SUPPLIER OVERVIEW  (sorted: worst upload % first)
 # ============================================================
 
-st.subheader(
-    "Supplier Overview"
-)
+supplier_counts = df["Supplier"].value_counts()
+sup_rows = []
+for s in SUPPLIERS:
+    uploaded = int(supplier_counts.get(s["name"], 0))
+    pct = uploaded / s["total"] * 100 if s["total"] else 0
+    sup_rows.append({"name": s["name"], "uploaded": uploaded, "total": s["total"],
+                     "pct": pct, "number": s["number"]})
+sup_rows.sort(key=lambda r: r["pct"])
+
+unknown = {k: int(v) for k, v in supplier_counts.items()
+           if k not in {s["name"] for s in SUPPLIERS}}
+
+style.section_label("Suppliers · upload progress")
+style.supplier_list(sup_rows, unknown)
+st.space("large")
 
 
-supplier_counts = (
-    df["Supplier"]
-    .value_counts()
-)
+# ============================================================
+# FILTERS  (same logic as v2)
+# ============================================================
+
+with st.sidebar:
+    st.space("small")
+    style.section_label("Filter")
+    supplier_options = sorted(df["Supplier"].dropna().unique())
+    chosen_suppliers = st.multiselect("Supplier", supplier_options)
+    readiness = st.radio("Configuration", ["All", "Ready", "Not Ready"], horizontal=True)
+    missing = st.multiselect("Missing", ["Has Image", "Has Categories", "Has Printing Area",
+                                         "Has Price", "Has Lids"])
+    search = st.text_input("Search name / article no.")
+
+view = df
+if chosen_suppliers:
+    view = view[view["Supplier"].isin(chosen_suppliers)]
+if readiness == "Ready":
+    view = view[view["Ready for Configuration"] == READY]
+elif readiness == "Not Ready":
+    view = view[view["Ready for Configuration"] == NOT_READY]
+for col in missing:
+    view = view[view[col] == NO]
+if search:
+    s = search.strip().lower()
+    view = view[view["Name"].fillna("").str.lower().str.contains(s, regex=False)
+                | view["Article No"].fillna("").astype(str).str.lower().str.contains(s, regex=False)]
 
 
-supplier_totals = {
+# ============================================================
+# TABLE + PREVIEW
+# ============================================================
 
-    "Wiegand-Glas": 887,
-
-    "Etivera": 189,
-
-    "Systempack": 225,
-
-    "Heinz-Glas": 264,
-
-    "Gläser & Flaschen": 301,
-
-    "Unknown (None)": 3
-}
-
-
-supplier_order = [
-
-    "Wiegand-Glas",
-
-    "Etivera",
-
-    "Systempack",
-
-    "Heinz-Glas",
-
-    "Gläser & Flaschen"
+STATUS_COLUMNS = [
+    "Height", "Diameter", "Width", "Depth", "Volume",
+    "Has Image", "Has Categories",
+    "Has Printing Area", "PA Name", "PA Width", "PA Height", "PA Image",
+    "Has Price", "Has Lids", "Ready for Configuration",
 ]
+DISPLAY_COLUMNS = ["PPP Art No", "Name", "Article No", "Supplier"] + STATUS_COLUMNS
 
-
-cols = st.columns(
-    len(supplier_order)
-)
-
-
-for col, supplier in zip(
-    cols,
-    supplier_order
-):
-
-    uploaded = supplier_counts.get(
-        supplier,
-        0
-    )
-
-    supplier_total = supplier_totals.get(
-        supplier,
-        0
-    )
-
-    percent = (
-        uploaded / supplier_total * 100
-        if supplier_total
-        else 0
-    )
-
-    col.metric(
-        supplier,
-        f"{uploaded}/{supplier_total}"
-    )
-
-    col.caption(
-        f"{percent:.1f}% uploaded"
-    )
-
-
-st.divider()
-
-
-# ============================================================
-# TWO PANEL LAYOUT
-# ============================================================
-
-left, right = st.columns(
-    [3, 1]
-)
-
-
-# ============================================================
-# LEFT PANEL
-# ============================================================
+left, right = st.columns([3, 1], gap="large")
 
 with left:
-
-    # --------------------------------------------------------
-    # COLUMNS TO DISPLAY
-    # --------------------------------------------------------
-
-    display_columns = [
-
-        "PPP Art No",
-
-        "Name",
-
-        "Article No",
-
-        "Supplier",
-
-        "Height",
-
-        "Diameter",
-
-        "Width",
-
-        "Depth",
-
-        "Volume",
-
-        "Has Image",
-
-        "Has Printing Area",
-
-        "PA Name",
-
-        "PA Width",
-
-        "PA Height",
-
-        "PA Image",
-
-        "Has Price",
-
-        "Has Lids",
-
-        "Ready for Configuration"
-    ]
-
-
-    table_df = df[
-        display_columns
-    ].copy()
-
-
-    # ========================================================
-    # AGGRID CONFIGURATION
-    # ========================================================
-
-    gb = GridOptionsBuilder.from_dataframe(
-        table_df
-    )
-
-
-    # --------------------------------------------------------
-    # DEFAULT COLUMN SETTINGS
-    # --------------------------------------------------------
-
-    gb.configure_default_column(
-        resizable=True,
-        sortable=True,
-        filter=True,
-        minWidth=90
-    )
-
-
-    # --------------------------------------------------------
-    # COLUMN WIDTHS
-    # --------------------------------------------------------
-
-    gb.configure_column(
-        "PPP Art No",
-        width=125,
-        pinned="left"
-    )
-
-    gb.configure_column(
-        "Name",
-        width=180
-    )
-
-    gb.configure_column(
-        "Article No",
-        width=140
-    )
-
-    gb.configure_column(
-        "Supplier",
-        width=140
-    )
-
-    gb.configure_column(
-        "Height",
-        width=100
-    )
-
-    gb.configure_column(
-        "Diameter",
-        width=105
-    )
-
-    gb.configure_column(
-        "Width",
-        width=95
-    )
-
-    gb.configure_column(
-        "Depth",
-        width=95
-    )
-
-    gb.configure_column(
-        "Volume",
-        width=95
-    )
-
-    gb.configure_column(
-        "Has Image",
-        width=110
-    )
-
-    # --------------------------------------------------------
-    # PA COLUMNS
-    # --------------------------------------------------------
-
-    gb.configure_column(
-        "Has Printing Area",
-        width=145,
-        headerClass="pa-header"
-    )
-
-    gb.configure_column(
-        "PA Name",
-        width=110,
-        headerClass="pa-header"
-    )
-
-    gb.configure_column(
-        "PA Width",
-        width=105,
-        headerClass="pa-header"
-    )
-
-    gb.configure_column(
-        "PA Height",
-        width=110,
-        headerClass="pa-header"
-    )
-
-    gb.configure_column(
-        "PA Image",
-        width=105,
-        headerClass="pa-header"
-    )
-
-
-    # --------------------------------------------------------
-    # OTHER COLUMNS
-    # --------------------------------------------------------
-
-    gb.configure_column(
-        "Has Price",
-        width=105
-    )
-
-    gb.configure_column(
-        "Has Lids",
-        width=100
-    )
-
-    gb.configure_column(
-        "Ready for Configuration",
-        width=175
-    )
-
-
-    # --------------------------------------------------------
-    # ROW SELECTION
-    # --------------------------------------------------------
-
-    gb.configure_selection(
-        selection_mode="single",
-        use_checkbox=False
-    )
-
-
-    # --------------------------------------------------------
-    # GRID OPTIONS
-    # --------------------------------------------------------
-
-    grid_options = gb.build()
-
-
-    # ========================================================
-    # CUSTOM AGGRID CSS
-    # ========================================================
-
-    custom_css = {
-
-        # PA headers
-        ".pa-header": {
-            "background-color": "#CBD5E1 !important",
-            "color": "#111827 !important",
-            "font-weight": "700 !important"
-        },
-
-        # Normal headers
-        ".ag-header-cell": {
-            "font-weight": "500"
-        },
-
-        # Header text
-        ".ag-header-cell-text": {
-            "font-size": "14px"
-        },
-
-        # Selected row
-        ".ag-row-selected": {
-            "background-color": "#E5E7EB !important"
-        }
-    }
-
-
-    # ========================================================
-    # RENDER AGGRID
-    # ========================================================
-
-    grid_response = AgGrid(
-
-        table_df,
-
-        gridOptions=grid_options,
-
+    style.section_label(f"Bottles · {len(view)} of {len(df)}")
+    table_df = view[["UUID"] + DISPLAY_COLUMNS].reset_index(drop=True)
+
+    styler = (table_df.style
+              .map(lambda v: f"color: {style.status_hex(v)}", subset=STATUS_COLUMNS)
+              .format(lambda v: f"■ {v}", subset=STATUS_COLUMNS))
+
+    col_cfg = {c: st.column_config.TextColumn(c.upper(), width="small") for c in STATUS_COLUMNS}
+    col_cfg.update({
+        "PPP Art No": st.column_config.TextColumn("PPP ART NO", pinned=True, width="small"),
+        "Name": st.column_config.TextColumn("NAME", width="medium"),
+        "Article No": st.column_config.TextColumn("ARTICLE NO", width="small"),
+        "Supplier": st.column_config.TextColumn("SUPPLIER", width="small"),
+        "Ready for Configuration": st.column_config.TextColumn("READY", width="small"),
+    })
+
+    event = st.dataframe(
+        styler,
+        column_order=DISPLAY_COLUMNS,      # UUID stays hidden
+        column_config=col_cfg,
+        hide_index=True,
         height=700,
-
-        width="100%",
-
-        update_mode=GridUpdateMode.SELECTION_CHANGED,
-
-        allow_unsafe_jscode=False,
-
-        custom_css=custom_css,
-
-        theme="streamlit",
-
-        fit_columns_on_grid_load=False,
-
-        reload_data=False
+        on_select="rerun",
+        selection_mode="single-row",
+        key="bottle_table",
     )
-
-
-# ============================================================
-# RIGHT PANEL
-# ============================================================
 
 with right:
-
-    st.subheader(
-        "Bottle Preview"
-    )
-
-
-    # --------------------------------------------------------
-    # GET SELECTED ROW
-    # --------------------------------------------------------
-
-    selected_rows = (
-        grid_response.get(
-            "selected_rows",
-            []
-        )
-    )
-
-
-    selected_row = None
-
-
-    if selected_rows is not None:
-
-        if isinstance(
-            selected_rows,
-            pd.DataFrame
-        ):
-
-            if not selected_rows.empty:
-                selected_row = (
-                    selected_rows.iloc[0]
-                )
-
-        elif isinstance(
-            selected_rows,
-            list
-        ):
-
-            if len(selected_rows) > 0:
-                selected_row = selected_rows[0]
-
-
-    # --------------------------------------------------------
-    # DISPLAY SELECTED BOTTLE
-    # --------------------------------------------------------
-
-    if selected_row is not None:
-
-        selected_uuid = selected_row.get(
-            "UUID"
-        )
-
-        # UUID is hidden from the table but available
-        # in the original dataframe.
-
-        matching_rows = df[
-            df["PPP Art No"]
-            == selected_row.get("PPP Art No")
-        ]
-
-
-        if not matching_rows.empty:
-
-            row = matching_rows.iloc[0]
-
-
-            # ------------------------------------------------
-            # TITLE
-            # ------------------------------------------------
-
-            st.markdown(
-                f"### {row['Name']}"
-            )
-
-
-            # ------------------------------------------------
-            # PPP ART NO
-            # ------------------------------------------------
-
-            st.write(
-                f"**PPP Art No:** "
-                f"{row['PPP Art No']}"
-            )
-
-
-            # ------------------------------------------------
-            # IMAGE
-            # ------------------------------------------------
-
-            if row["Image URL"]:
-
-                st.image(
-                    row["Image URL"],
-                    width="stretch"
-                )
-
-            else:
-
-                st.warning(
-                    "No image available"
-                )
-
-
-            st.divider()
-
-
-            # ------------------------------------------------
-            # DETAILS
-            # ------------------------------------------------
-
-            st.markdown(
-                "### Details"
-            )
-
-
-            st.write(
-                f"**Supplier Article Number:** "
-                f"{row['Article No']}"
-            )
-
-
-            st.write(
-                f"**Height:** "
-                f"{row['Height']}"
-            )
-
-
-            st.write(
-                f"**Diameter:** "
-                f"{row['Diameter']}"
-            )
-
-
-            st.write(
-                f"**Width:** "
-                f"{row['Width']}"
-            )
-
-
-            st.write(
-                f"**Depth:** "
-                f"{row['Depth']}"
-            )
-
-
-            st.write(
-                f"**Volume:** "
-                f"{row['Volume']}"
-            )
-
-
-            st.write(
-                f"**Supplier:** "
-                f"{row['Supplier']}"
-            )
-
-
-            st.divider()
-
-
-            # ------------------------------------------------
-            # PRINTING AREA
-            # ------------------------------------------------
-
-            st.markdown(
-                "### Printing Area"
-            )
-
-
-            st.write(
-                f"**Printing Area:** "
-                f"{row['Has Printing Area']}"
-            )
-
-
-            st.write(
-                f"**PA Name:** "
-                f"{row['PA Name']}"
-            )
-
-
-            st.write(
-                f"**PA Width:** "
-                f"{row['PA Width']}"
-            )
-
-
-            st.write(
-                f"**PA Height:** "
-                f"{row['PA Height']}"
-            )
-
-
-            st.write(
-                f"**PA Image:** "
-                f"{row['PA Image']}"
-            )
-
-
-            st.divider()
-
-
-            # ------------------------------------------------
-            # IMAGE QUALITY
-            # ------------------------------------------------
-
-            if row["Image URL"]:
-
-                quality = check_image_quality(
-                    row["Image URL"]
-                )
-
-
-                if isinstance(
-                    quality,
-                    dict
-                ):
-
-                    msg = (
-                        f"Image Quality: "
-                        f"{quality['quality']}\n\n"
-
-                        f"Resolution: "
-                        f"{quality['width']} × "
-                        f"{quality['height']}\n\n"
-
-                        f"Sharpness: "
-                        f"{quality['sharpness']:.1f}"
-                    )
-
-
-                    if quality["quality"] == "Good":
-
-                        st.success(
-                            msg
-                        )
-
-                    else:
-
-                        st.error(
-                            msg
-                        )
-
-                else:
-
-                    st.error(
-                        f"Image Quality: {quality}"
-                    )
-
-            else:
-
-                st.warning(
-                    "No image available"
-                )
-
-
-            # ------------------------------------------------
-            # STATUS
-            # ------------------------------------------------
-
-            st.write(
-                f"**Image:** "
-                f"{row['Has Image']}"
-            )
-
-
-            st.write(
-                f"**Printing Area:** "
-                f"{row['Has Printing Area']}"
-            )
-
-
-            st.write(
-                f"**Price:** "
-                f"{row['Has Price']}"
-            )
-
-
-            st.write(
-                f"**Lids:** "
-                f"{row['Has Lids']}"
-            )
-
-
-            st.write(
-                f"**Configuration:** "
-                f"{row['Ready for Configuration']}"
-            )
-
-        else:
-
-            st.info(
-                "Select a bottle from the table."
-            )
-
+    style.section_label("Bottle preview")
+
+    rows_selected = event.selection.rows if event is not None else []
+    if not rows_selected:
+        style.empty_card("Select a bottle from the table.")
     else:
+        row = table_df.iloc[rows_selected[0]]
+        row = df[df["UUID"] == row["UUID"]].iloc[0]
 
-        st.info(
-            "Select a bottle from the table."
-        )
+        style.product_card(row["Name"], row["PPP Art No"], row["Article No"], row["Image URL"])
+
+        # one detail call for the selected bottle only (cached)
+        try:
+            d = get_bottle_params(headers, row["UUID"])
+        except Exception:
+            d = {}
+
+        def measured(k, unit=""):
+            v = d.get(k)
+            if isinstance(v, (int, float)) and v:
+                return f"{v:g} {unit}".rstrip(), YES
+            return "missing", NO
+
+        fields = [(label, *measured(k, unit)) for label, k, unit in (
+            ("Height", "height", "mm"), ("Diameter", "diameter", "mm"),
+            ("Width", "width", "mm"), ("Depth", "depth", "mm"),
+            ("Volume", "volume", "ml"), ("Weight", "weight", "g"))]
+        fields.append(("Mouth", d.get("mouthName") or "missing", YES if d.get("mouthName") else NO))
+        fields.append(("Image", row["Has Image"], row["Has Image"]))
+        fields.append(("Categories", row["Has Categories"], row["Has Categories"]))
+        style.checklist(fields, heading="Fields")
+
+        style.checklist([("Supplier", row["Supplier"], None),
+                         ("Article no.", row["Article No"] or "-", None)],
+                        heading="Supplier")
+
+        style.checklist([(label, row[key], row[key]) for label, key in (
+            ("Printing area", "Has Printing Area"), ("PA name", "PA Name"),
+            ("PA width", "PA Width"), ("PA height", "PA Height"), ("PA image", "PA Image"))],
+            heading="Printing area")
+
+        if row["Image URL"]:
+            q = check_image_quality(row["Image URL"])
+            if isinstance(q, dict):
+                img_rows = [("Quality", q["quality"], q["quality"]),
+                            ("Resolution", f"{q['width']} × {q['height']}", None),
+                            ("Sharpness", f"{q['sharpness']:.1f}", None)]
+            else:
+                img_rows = [("Quality", q, q)]
+        else:
+            img_rows = [("Quality", "No Image", "No Image")]
+        style.checklist(img_rows, heading="Image")
+
+        style.checklist([(label, row[key], row[key]) for label, key in (
+            ("Price", "Has Price"), ("Lids", "Has Lids"),
+            ("Configuration", "Ready for Configuration"))],
+            heading="Status")

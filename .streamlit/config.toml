@@ -1,0 +1,39 @@
+# Theme for the Bottle Upload dashboard (Premium Packaging Portal look).
+# Note: this file applies to every app started from this folder (app.py too).
+
+[client]
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#1C1B19"
+backgroundColor = "#F7F5F1"
+secondaryBackgroundColor = "#EFEAE2"
+textColor = "#1C1B19"
+linkColor = "#1C1B19"
+borderColor = "#D6D4D1"
+dataframeBorderColor = "#D6D4D1"
+dataframeHeaderBackgroundColor = "#EFEAE2"
+baseRadius = "2px"
+buttonRadius = "0px"
+showWidgetBorder = true
+baseFontSize = 14
+
+# status colours (muted) - replaces Streamlit's default red/orange/green/blue
+redColor = "#8E2A3A"
+orangeColor = "#A8721A"
+yellowColor = "#A8721A"
+greenColor = "#3F6B4E"
+blueColor = "#8A847A"
+violetColor = "#8A847A"
+grayColor = "#8A847A"
+
+font = "Montserrat:https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600&display=swap, sans-serif"
+headingFont = "Cormorant Garamond:https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500&display=swap, serif"
+headingFontWeights = 500
+codeFont = "IBM Plex Mono:https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400&display=swap, monospace"
+
+[theme.sidebar]
+backgroundColor = "#EFEAE2"
+secondaryBackgroundColor = "#E7E0D5"
+borderColor = "#D6D4D1"

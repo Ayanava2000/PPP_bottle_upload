@@ -1,6 +1,5 @@
-streamlit
+streamlit>=1.59
 requests
 pandas
 numpy
 opencv-python-headless
-streamlit-aggrid
