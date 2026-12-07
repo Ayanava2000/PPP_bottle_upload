@@ -114,12 +114,14 @@ def _paged(headers, params):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_bottles(headers):
-    """Bottle list + supplier of every bottle (via the supplier filter) - no per-bottle calls."""
+def load_bottles(headers, suppliers):
+    """Bottle list + supplier of every bottle (via the supplier filter) - no per-bottle calls.
+    suppliers = ((number, name), ...) - part of the cache key, so adding a supplier
+    to SUPPLIERS loads fresh data instead of reusing a cached result without it."""
     with ThreadPoolExecutor(max_workers=4) as ex:
         all_future = ex.submit(_paged, headers, {})
-        sup_futures = {s["name"]: ex.submit(_paged, headers, {"filters[suppliers][]": s["number"]})
-                       for s in SUPPLIERS}
+        sup_futures = {name: ex.submit(_paged, headers, {"filters[suppliers][]": number})
+                       for number, name in suppliers}
         bottles = list({b["uuid"]: b for b in all_future.result()}.values())
         supplier_of = {}
         for name, fut in sup_futures.items():
@@ -258,7 +260,7 @@ headers = {
 
 try:
     with st.spinner("Loading bottle list and suppliers..."):
-        bottles, supplier_of = load_bottles(headers)
+        bottles, supplier_of = load_bottles(headers, tuple((s["number"], s["name"]) for s in SUPPLIERS))
     no_diameter = tuple(sorted(b["uuid"] for b in bottles if not b.get("diameter")))
     with st.sidebar:
         style.section_label("Data")
